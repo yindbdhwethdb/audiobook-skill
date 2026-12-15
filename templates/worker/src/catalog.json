@@ -33,7 +33,12 @@
           "createdAt": "2026-01-01T12:30:00+00:00",
           "driveFileId": "REPLACE_WITH_DRIVE_FILE_ID_2"
         }
-      ]
+      ],
+      "download": {
+        "filename": "example-book-audiobook-48kbps.zip",
+        "bytes": 21000000,
+        "driveFileId": "REPLACE_WITH_DRIVE_FILE_ID_ZIP"
+      }
     }
   ]
 }
