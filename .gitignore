@@ -1,0 +1,8 @@
+.dev.vars
+.share-token
+drive-file-ids.json
+node_modules/
+.wrangler/
+__pycache__/
+*.mp3
+*.zip

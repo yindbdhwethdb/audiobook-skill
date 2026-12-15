@@ -1,0 +1,30 @@
+name = "audiobook-library"
+main = "src/index.js"
+# Must not be in the future in UTC; if your local date is ahead of UTC,
+# use an earlier date.
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Storage option A (default): Google Drive. Chapter driveFileIds live in
+# src/catalog.json server-side; the Worker proxies range streaming.
+# No binding needed.
+
+# Storage option B: Workers KV (no payment method; free plan 1 GB total,
+# 25 MiB per value). Create: npx wrangler kv namespace create AUDIO_KV
+# [[kv_namespaces]]
+# binding = "AUDIO_KV"
+# id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# Storage option C: R2 (10 GB free, but enabling requires a payment method).
+# Create: npx wrangler r2 bucket create audiobook-library
+# [[r2_buckets]]
+# binding = "AUDIO_BUCKET"
+# bucket_name = "audiobook-library"
+
+# SHARE_TOKEN is a secret, never commit it:
+#   openssl rand -hex 24
+#   npx wrangler secret put SHARE_TOKEN
+# For local dev, copy .dev.vars.example to .dev.vars and set a test token.
+
+# Optional custom domain (recommended; also required for Cloudflare Access):
+# routes = [{ pattern = "listen.example.com", custom_domain = true }]
