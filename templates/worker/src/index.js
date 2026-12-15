@@ -1,7 +1,4 @@
-// Audiobook library on Cloudflare Workers.
-// Storage: Google Drive anyone-with-link files (IDs server-side, range-proxied),
-// or Workers KV, or R2 — see wrangler.toml. Catalog: src/catalog.js (generated
-// from catalog.json by templates/scripts/make_catalog.py).
+// Audiobook library on Cloudflare Workers + R2.
 // Private sharing to known people: every route requires the SHARE_TOKEN secret,
 // supplied as /s/<token>/... (works in browsers and podcast apps), an
 // x-share-token header, or a cookie set after visiting a token link.
@@ -109,35 +106,40 @@ export function parseRange(header, size) {
   return { offset: start, length: end - start + 1 };
 }
 
+async function serveDrive(request, { driveFileId, bytes, filename, contentType, disposition }) {
+  if (parseRange(request.headers.get("range"), bytes) === "invalid") {
+    return new Response("Range not satisfiable", {
+      status: 416, headers: { ...SECURITY_HEADERS, "content-range": `bytes */${bytes}` },
+    });
+  }
+  const upstream = await fetch(
+    `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveFileId)}&export=download&confirm=t`,
+    { headers: request.headers.get("range") ? { range: request.headers.get("range") } : {}, redirect: "follow" },
+  );
+  if (!upstream.ok && upstream.status !== 206) {
+    return new Response("Upstream storage error", { status: 502, headers: SECURITY_HEADERS });
+  }
+  const headers = new Headers(SECURITY_HEADERS);
+  headers.set("content-type", contentType);
+  headers.set("accept-ranges", "bytes");
+  headers.set("cache-control", "private, max-age=86400");
+  headers.set("content-disposition", `${disposition}; filename="${filename}"`);
+  for (const h of ["content-length", "content-range"]) {
+    const v = upstream.headers.get(h);
+    if (v) headers.set(h, v);
+  }
+  return new Response(request.method === "HEAD" ? null : upstream.body,
+    { status: upstream.status, headers });
+}
+
 async function serveAudio(request, env, key) {
   // Google Drive storage: chapter files live in the user's Drive folder
   // shared "anyone with the link"; file IDs stay server-side in the catalog
   // and audio is proxied with the client's Range header forwarded.
   const driveChapter = catalog.books.flatMap((b) => b.chapters).find((c) => c.key === key);
   if (driveChapter && driveChapter.driveFileId) {
-    if (parseRange(request.headers.get("range"), driveChapter.bytes) === "invalid") {
-      return new Response("Range not satisfiable", {
-        status: 416, headers: { ...SECURITY_HEADERS, "content-range": `bytes */${driveChapter.bytes}` },
-      });
-    }
-    const upstream = await fetch(
-      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(driveChapter.driveFileId)}&export=download&confirm=t`,
-      { headers: request.headers.get("range") ? { range: request.headers.get("range") } : {}, redirect: "follow" },
-    );
-    if (!upstream.ok && upstream.status !== 206) {
-      return new Response("Upstream storage error", { status: 502, headers: SECURITY_HEADERS });
-    }
-    const headers = new Headers(SECURITY_HEADERS);
-    headers.set("content-type", "audio/mpeg");
-    headers.set("accept-ranges", "bytes");
-    headers.set("cache-control", "private, max-age=86400");
-    headers.set("content-disposition", `inline; filename="${key.split("/").pop()}"`);
-    for (const h of ["content-length", "content-range"]) {
-      const v = upstream.headers.get(h);
-      if (v) headers.set(h, v);
-    }
-    return new Response(request.method === "HEAD" ? null : upstream.body,
-      { status: upstream.status, headers });
+    return serveDrive(request, { driveFileId: driveChapter.driveFileId, bytes: driveChapter.bytes,
+      filename: key.split("/").pop(), contentType: "audio/mpeg", disposition: "inline" });
   }
   // Workers KV storage (no payment method needed): whole chapter value is
   // read and the requested byte range is sliced out here.
@@ -193,28 +195,57 @@ async function serveAudio(request, env, key) {
 function publicCatalog() {
   // Strip server-side storage ids (e.g. Google Drive file ids) before
   // anything reaches a listener's browser.
-  return { ...catalog, books: catalog.books.map((b) => ({ ...b, chapters: b.chapters.map(({ driveFileId, ...ch }) => ch) })) };
+  return { ...catalog, books: catalog.books.map((b) => { const { download, ...rest } = b; return { ...rest, ...(download ? { download: { filename: download.filename, bytes: download.bytes } } : {}), chapters: b.chapters.map(({ driveFileId, ...ch }) => ch) }; }) };
 }
 
 function playerHtml(token) {
   const data = JSON.stringify(publicCatalog()).replace(/</g, "\\u003c");
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111111">
 <meta name="robots" content="noindex,nofollow">
 <title>${xmlEscape(catalog.network)} — private library</title>
 <style>
-:root{color-scheme:light dark}body{font-family:system-ui,sans-serif;margin:0 auto;max-width:760px;padding:20px;line-height:1.45}
-h1{font-size:1.4rem}.book{border:1px solid #8884;border-radius:12px;padding:16px;margin:16px 0}
-.ch{display:flex;justify-content:space-between;gap:12px;width:100%;text-align:left;padding:10px;border:0;border-top:1px solid #8883;background:none;color:inherit;cursor:pointer;font:inherit}
-.ch.active{font-weight:700}.meta{opacity:.75;font-size:.9em}
-#bar{position:sticky;bottom:0;background:Canvas;padding:12px 0;border-top:1px solid #8884}
-audio{width:100%}select,button.ctl{font:inherit;padding:6px 10px;margin-right:8px}
-#progress{border:1px solid #8884;border-radius:12px;padding:16px;margin:16px 0}
+/* Mobile-first per Chrome Modern Web Guidance (form-factor-adaptation +
+   responsive-design): 44px touch targets on coarse pointers, safe-area
+   insets, dynamic viewport units, fluid type, no horizontal overflow. */
+:root{color-scheme:light dark;--target:24px}
+@media(pointer:coarse){:root{--target:44px}}
+*{box-sizing:border-box}
+html{scroll-padding-bottom:calc(11rem + env(safe-area-inset-bottom,0px));-webkit-text-size-adjust:100%}
+body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0 auto;max-width:760px;min-height:100dvh;
+ padding:20px max(16px,env(safe-area-inset-right,0px)) 20px max(16px,env(safe-area-inset-left,0px));
+ line-height:1.5;overflow-wrap:break-word;-webkit-tap-highlight-color:transparent}
+h1{font-size:clamp(1.4rem,1.1rem + 2vw,1.9rem);text-wrap:balance;margin:.2em 0}
+h2{text-wrap:balance}p{text-wrap:pretty}
+a{overflow-wrap:anywhere}
+.book{border:1px solid #8884;border-radius:14px;padding:16px;margin:16px 0;container:book / inline-size}
+.ch{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;min-block-size:var(--target);
+ text-align:left;padding:12px 10px;border:0;border-top:1px solid #8883;background:none;color:inherit;cursor:pointer;
+ font:inherit;touch-action:manipulation;border-radius:8px}
+.ch:active{background:#8882}
+.ch.active{font-weight:700;background:#8882}
+.ch .meta{flex:none;font-variant-numeric:tabular-nums}
+.meta{opacity:.75;font-size:.92em}
+#bar{position:sticky;bottom:0;background:Canvas;background:color-mix(in srgb,Canvas 88%,transparent);
+ backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+ padding:10px 0 max(10px,env(safe-area-inset-bottom,0px));border-top:1px solid #8884}
+#now{font-weight:600;margin-bottom:6px}
+audio{width:100%;min-block-size:var(--target)}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.controls label{display:inline-flex;align-items:center;gap:6px;min-block-size:var(--target)}
+select,button.ctl{font:inherit;min-block-size:var(--target);min-inline-size:var(--target);
+ padding:8px 14px;border:1px solid #8886;border-radius:10px;background:none;color:inherit;touch-action:manipulation;cursor:pointer}
+button.ctl:active{background:#8882}
+#progress{border:1px solid #8884;border-radius:14px;padding:16px;margin:16px 0}
 #progress h2{font-size:1.1rem;margin-top:0}
-#progress textarea{width:100%;box-sizing:border-box;font:inherit;padding:8px;margin:8px 0;border:1px solid #8886;border-radius:8px;background:none;color:inherit}
+#progress textarea{width:100%;font:inherit;font-size:16px;padding:10px;margin:8px 0;border:1px solid #8886;border-radius:10px;background:none;color:inherit}
 #progress-status{min-height:1.4em;margin:8px 0 0}
 #progress-status.error{color:#c0392b;font-weight:600}
+@media(max-width:480px){body{padding-top:14px}.book,#progress{padding:12px;border-radius:12px}
+ .controls{gap:6px}select,button.ctl{padding:8px 10px}}
 </style></head><body>
 <h1>${xmlEscape(catalog.network)}</h1>
 <p class="meta">Private library shared to known people. Progress is remembered on this device.</p>
@@ -234,7 +265,7 @@ audio{width:100%}select,button.ctl{font:inherit;padding:6px 10px;margin-right:8p
 <div id="bar">
   <div id="now" class="meta">Choose a chapter</div>
   <audio id="player" controls preload="metadata"></audio>
-  <div>
+  <div class="controls">
     <label>Speed <select id="speed"><option>0.75</option><option>1</option><option>1.25</option><option>1.5</option><option>1.75</option><option>2</option></select></label>
     <label>Sleep <select id="sleep"><option value="0">off</option><option value="10">10 min</option><option value="20">20 min</option><option value="30">30 min</option><option value="45">45 min</option><option value="60">60 min</option></select></label>
     <button class="ctl" id="prev">Previous</button><button class="ctl" id="next">Next</button>
@@ -253,6 +284,11 @@ function play(book,ch,autoplay=true,startAt=null){
   current={book,ch};
   document.querySelectorAll('.ch').forEach(el=>el.classList.toggle('active',el.dataset.id===book.id+':'+ch.n));
   now.textContent=book.title+' — '+ch.title+' ('+fmt(ch.durationSecs)+')';
+  if('mediaSession' in navigator){try{navigator.mediaSession.metadata=new MediaMetadata({title:ch.title,artist:book.author,album:book.title});
+   navigator.mediaSession.setActionHandler('previoustrack',()=>step(-1));
+   navigator.mediaSession.setActionHandler('nexttrack',()=>step(1));
+   navigator.mediaSession.setActionHandler('seekbackward',d=>{player.currentTime=Math.max(0,player.currentTime-(d.seekOffset||15))});
+   navigator.mediaSession.setActionHandler('seekforward',d=>{player.currentTime=Math.min(player.duration||1e9,player.currentTime+(d.seekOffset||15))});}catch(e){}}
   player.src=audioUrl(ch);
   player.playbackRate=Number(document.getElementById('speed').value);
   const saved=startAt!==null?startAt:store.get('pos:'+book.id+':'+ch.n);
@@ -301,6 +337,10 @@ for(const book of CATALOG.books){
   const feed='/s/'+encodeURIComponent(TOKEN)+'/feed/'+book.id+'.xml';
   div.querySelectorAll('p')[2].innerHTML='Podcast app feed (add by URL): <a></a>';
   const a=div.querySelector('a');a.href=feed;a.textContent=location.origin+feed;
+  if(book.download){const dp=document.createElement('p');const da=document.createElement('a');
+    da.href='/s/'+encodeURIComponent(TOKEN)+'/download/'+book.id+'.zip';
+    da.textContent='Download full audiobook zip ('+Math.round(book.download.bytes/1048576)+' MB, resumable)';
+    dp.appendChild(da);div.appendChild(dp);}
   for(const ch of book.chapters){
     const b=document.createElement('button');b.className='ch';b.dataset.id=book.id+':'+ch.n;
     b.innerHTML='<span></span><span class="meta"></span>';
@@ -463,6 +503,13 @@ export default {
       return new Response(rssFeed(book, url.origin, auth.token), {
         headers: { ...SECURITY_HEADERS, "content-type": "application/rss+xml; charset=utf-8" },
       });
+    }
+    const dlMatch = /^\/download\/([a-z0-9-]+)\.zip$/.exec(auth.rest);
+    if (dlMatch) {
+      const book = findBook(dlMatch[1]);
+      if (!book || !book.download || !book.download.driveFileId) return new Response("Not found", { status: 404, headers: SECURITY_HEADERS });
+      return serveDrive(request, { driveFileId: book.download.driveFileId, bytes: book.download.bytes,
+        filename: book.download.filename, contentType: "application/zip", disposition: "attachment" });
     }
     if (auth.rest.startsWith("/audio/")) {
       const key = auth.rest.slice("/audio/".length).split("/").map(decodeURIComponent).join("/");
