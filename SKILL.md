@@ -1,6 +1,6 @@
 ---
 name: audiobook
-description: Create a chapter-by-chapter AI-narrated audiobook from a book text and share it privately with friends via a token-gated Cloudflare Worker player + private RSS feed (Google Drive / KV / R2 storage), with voice-sample approval gate, spoken provenance, progress codes, and optional Telegram delivery. Use when a user asks to make an audiobook, narrate a book, or share audio privately.
+description: Create a chapter-by-chapter AI-narrated audiobook from a book text and share it privately with friends via a token-gated Cloudflare Worker player + private RSS feed (Google Drive / KV / R2 storage), with voice-sample approval gate, spoken provenance, progress codes, one-click full-zip download, a mainland-China-reachable pages.dev mirror, mobile-first player, and optional Telegram delivery. Use when a user asks to make an audiobook, narrate a book, or share audio privately.
 ---
 
 # Audiobook production + private sharing
@@ -122,8 +122,43 @@ template ships placeholder IDs only.
    Feed URL: `<worker-url>/s/<token>/feed/<book-id>.xml`.
 6. Optional: custom domain + Cloudflare Access email-PIN allowlist as a
    second layer for the web player (podcast apps still use the token).
-   `workers.dev` can be slow/unreachable from some regions — test with the
-   actual listeners; a custom domain usually helps.
+
+### Two hostnames: "the global one" and "the Chinese one"
+
+`*.workers.dev` is DNS-poisoned / blocked in mainland China (the shared
+suffix is singled out; Cloudflare itself is not). If any listener is in
+mainland China, deploy the **same code** a second time as a Cloudflare
+**Pages** project — `*.pages.dev` currently resolves cleanly there. Name
+them with the user (real run: workers.dev = "the global one",
+pages.dev = "the Chinese one") and keep both links in the share message.
+
+```bash
+# templates/worker/ already contains functions/[[path]].js (Pages adapter
+# that forwards to the Worker fetch handler) and pages-dist/index.html.
+npx wrangler pages project create <name> --production-branch main
+# note the assigned hostname, e.g. <name>-d92.pages.dev
+npx wrangler pages secret put SHARE_TOKEN --project-name <name>  # SAME token
+npx wrangler pages deploy pages-dist --project-name <name> --branch main
+```
+
+Rules learned the hard way:
+- Same token on both hostnames; rotating it cuts off both.
+- Audio bytes are fetched server-side by Cloudflare, so Drive being
+  unreachable from China does not matter — listeners only need the
+  pages.dev hostname to resolve.
+- A fresh Pages hostname may return 522 for a minute during propagation;
+  recheck before debugging.
+- `pages.dev` is also a shared suffix: clean today is not a guarantee.
+  The durable fix is the user's own domain as a custom domain (expect
+  Cloudflare free-edge latency/timeouts from mainland China; no ICP
+  filing needed while hosting stays outside China).
+- If the two sites must diverge (e.g. mobile improvements only on the
+  Chinese one, global one byte-for-byte unchanged), fork the project
+  directory per hostname, hash the untouched site's player page before
+  and after, and keep catalogs in sync manually. Every code/catalog
+  update redeploys **both** unless divergence is intentional.
+- Verify the Chinese link from an actual mainland network without VPN;
+  the agent usually cannot test that itself — say so and ask.
 
 ## 8. Verification checklist (run all, report results)
 
@@ -131,7 +166,13 @@ template ships placeholder IDs only.
 - [ ] Player loads with token, lists every chapter, sets cookie.
 - [ ] Chapter plays; seeking mid-chapter works (range request → 206).
 - [ ] RSS feed renders with one item per chapter and `<itunes:block>Yes</itunes:block>`.
-- [ ] Player HTML and `/catalog.json` contain **no** Drive file IDs.
+- [ ] Player HTML and `/catalog.json` contain **no** Drive file IDs
+      (including the zip `download.driveFileId` — public catalog keeps
+      only filename + bytes).
+- [ ] Full-zip download: no-token 401; range request 206 byte-exact
+      against the local zip; invalid range 416; attachment filename.
+- [ ] If a pages.dev mirror exists: same checks on that hostname, plus
+      confirmation from a mainland-China network without VPN.
 - [ ] Progress export → clear site data → import restores chapter, position,
       and speed; invalid code changes nothing and shows an error.
 - [ ] `node test/worker.test.mjs` passes (mock storage, no account needed).
@@ -147,6 +188,34 @@ per-chapter positions, timestamp. Import tolerates surrounding text, validates
 everything before changing anything, and resumes playback. No server storage,
 no accounts. Teach listeners: export on one device, paste anywhere (notes,
 chat), import on the other.
+
+## 9b. One-click full-zip download (preferred over Telegram for large files)
+
+Upload the full-book zip to the same Drive folder; add
+`download: {filename, bytes, driveFileId}` to the book in the catalog.
+The player shows "Download full audiobook zip (N MB, resumable)" linking
+to `/s/<token>/download/<book-id>.zip`; the Worker range-proxies it as an
+attachment. Recipients never see a Drive link or file ID (no redirect;
+network tab shows only your hostname), downloads resume after
+interruption, and there is no expiry. This beats Telegram bots (50 MB
+cap, part reassembly), expiring file-host links, and public GitHub
+Releases (wrong lane for in-copyright titles) for known-people sharing.
+Caveat to state: Drive files are anyone-with-link, so a leaked file ID
+would bypass the token — IDs must never reach browsers (tested).
+
+## 9c. Mobile-first player (Chrome Modern Web Guidance)
+
+Use the Modern Web Guidance skill (developer.chrome.com/docs/
+modern-web-guidance; `npx modern-web-guidance@latest search/retrieve`,
+guides `form-factor-adaptation` + `responsive-design`) for player UI.
+Template already applies: `viewport-fit=cover` + safe-area insets,
+44px touch targets under `@media (pointer: coarse)`, sticky blurred
+player bar with `scroll-padding-bottom`, fluid `clamp()` type, `100dvh`,
+`overflow-wrap: anywhere` for long feed links (no horizontal scroll at
+320px), 16px textarea font (prevents iOS focus zoom), text-wrap
+balance/pretty, and Media Session API (lock-screen title/author/album,
+prev/next, +/-15s seek). Keep the audio element native — platform
+controls beat custom ones for accessibility and background playback.
 
 ## 10. Sharing
 
@@ -166,6 +235,10 @@ chat), import on the other.
   env var, splits/checks sizes, sends with captions). Never hardcode the bot
   token; it is a full credential for the bot.
 - Send a sample chapter first and confirm receipt/playback before bulk sends.
+- Prefer the one-click zip download (9b) for large files; Telegram is a
+  fallback lane, and a stored bot token may be dead — test `getMe`
+  before promising delivery. Single-file >50 MB needs a local Bot API
+  server (2 GB cap) — rarely worth maintaining.
 
 ## Troubleshooting (from real failures)
 
@@ -182,6 +255,9 @@ chat), import on the other.
 | Feed appears in podcast directories | You submitted it, or missing `<itunes:block>`. Private feeds: block tag + never submit. |
 | Player page leaks storage IDs | Strip `driveFileId` server-side before rendering (template does this; keep the test). |
 | Voice pick treated as final, user wanted more samples | Sampling is a gate: confirm final voice + chapter one explicitly before the full run. |
+| Link dead in mainland China, fine elsewhere | `workers.dev` suffix blocked/DNS-poisoned there. Deploy pages.dev mirror (same token) or bind own domain; verify from mainland network without VPN. |
+| Fresh pages.dev returns 522 | Hostname propagation. Wait ~1 minute and recheck before debugging. |
+| Download recipients see Drive link | They must not: proxy server-side, no redirect, strip `download.driveFileId` from public catalog, test for ID leakage. |
 | Chapter audio truncated / wrong order | Manifest-driven pipeline; verify duration/bytes per chapter and spot-check ends. |
 
 ## Security summary
