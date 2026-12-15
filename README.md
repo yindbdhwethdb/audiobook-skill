@@ -23,6 +23,14 @@ contains the deployable Cloudflare Worker and helper scripts it uses.
   - Private RSS per book (`<itunes:block>Yes</itunes:block>`, never submitted to
     directories) — friends add it by URL in Pocket Casts / Apple Podcasts.
   - HTTP range streaming, so seeking and resume work in browsers and podcast apps.
+  - **One-click full-zip download** — resumable, token-gated, recipients
+    never see a Google Drive link.
+  - **Two hostnames** — workers.dev ("the global one") plus a pages.dev
+    mirror ("the Chinese one") for mainland-China reachability, where
+    `workers.dev` is blocked; same token, same library.
+  - **Mobile-first player** — 44px touch targets, safe-area insets,
+    sticky player bar, lock-screen Media Session controls (Chrome
+    Modern Web Guidance).
   - **Progress codes**: export your place as plain text (a human-readable line
     plus an `ABP1.…` code), paste it on another device, resume exactly there.
     Nothing is stored on the server.
@@ -49,7 +57,9 @@ contains the deployable Cloudflare Worker and helper scripts it uses.
                                           token gate on every route
                                           ├─ /s/<token>/            web player
                                           ├─ /s/<token>/feed/*.xml  private RSS
-                                          └─ /s/<token>/audio/*     range proxy to Drive
+                                          ├─ /s/<token>/audio/*     range proxy to Drive
+                                          └─ /s/<token>/download/*  full-zip download
+                                          (deploy twice: workers.dev + pages.dev mirror)
                                                                │
                                           friends: browser or podcast app
 ```
