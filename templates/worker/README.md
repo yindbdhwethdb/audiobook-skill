@@ -3,6 +3,8 @@
 Token-gated Cloudflare Worker: web player (resume, speed, sleep timer,
 progress codes), private RSS per book (`<itunes:block>Yes</itunes:block>`),
 range streaming from Google Drive (default), Workers KV, or R2.
+Mobile-first player (Modern Web Guidance) with one-click full-zip
+download (`download` in catalog; ID stripped from public responses).
 
 ## Deploy
 
@@ -39,3 +41,19 @@ npm test   # mock storage, no account needed
 2. Upload to Drive/KV/R2; record IDs privately.
 3. Regenerate catalog (`../scripts/make_catalog.py`, `../scripts/merge_drive_ids.py`).
 4. `npx wrangler deploy`, then run the verification checklist in `../../SKILL.md`.
+
+
+## Chinese mirror (pages.dev)
+
+`workers.dev` is blocked in mainland China. Deploy the same code to
+Pages for a reachable hostname (same SHARE_TOKEN):
+
+```bash
+npx wrangler pages project create <name> --production-branch main
+npx wrangler pages secret put SHARE_TOKEN --project-name <name>
+npx wrangler pages deploy pages-dist --project-name <name> --branch main
+```
+
+`functions/[[path]].js` adapts the Worker fetch handler to Pages.
+Redeploy both hostnames on every update; verify the mirror from a
+mainland network without VPN. See `../../SKILL.md` section 7.
